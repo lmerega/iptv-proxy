@@ -130,7 +130,7 @@ func (c *Client) Action(config *config.ProxyConfig, action string, q url.Values)
 		if len(q["category_id"]) > 0 {
 			categoryID = q["category_id"][0]
 		}
-		respBody, err = c.GetSeries(categoryID)
+		respBody, err = c.seriesListResponse(categoryID)
 	case getSerieInfo:
 		httpcode, err = validateParams(q, "series_id")
 		if err != nil {

@@ -62,6 +62,51 @@ func (c *Client) rawInfoResponse(action, idParam, id, label string) (json.RawMes
 	return json.RawMessage(body), nil
 }
 
+// seriesListResponse forwards the provider's get_series catalog unchanged. The
+// typed decoder rejects the whole list when a single element has an odd shape,
+// which made the proxy answer 502 for catalogs of thousands of series.
+func (c *Client) seriesListResponse(categoryID string) (json.RawMessage, error) {
+	const label = "series list"
+	u, err := url.Parse(strings.TrimRight(c.BaseURL, "/") + "/player_api.php")
+	if err != nil {
+		return nil, errors.New("invalid " + label + " provider address")
+	}
+	q := u.Query()
+	q.Set("username", c.Username)
+	q.Set("password", c.Password)
+	q.Set("action", "get_series")
+	if categoryID != "" {
+		q.Set("category_id", categoryID)
+	}
+	u.RawQuery = q.Encode()
+	req, err := http.NewRequestWithContext(c.Context, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, errors.New("could not build " + label + " request")
+	}
+	req.Header.Set("User-Agent", c.UserAgent)
+	resp, err := c.doWithTransientRetry(req)
+	if err != nil {
+		return nil, errors.New(label + " provider request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, errors.New(label + " provider returned an unsuccessful response")
+	}
+	const maxListBytes = 64 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxListBytes+1))
+	if err != nil || len(body) > maxListBytes {
+		return nil, errors.New("could not read " + label + " provider response")
+	}
+	body = bytes.TrimSpace(body)
+	if !json.Valid(body) {
+		return nil, errors.New(label + " provider returned invalid JSON")
+	}
+	if len(body) == 0 || body[0] != '[' {
+		return nil, errors.New(label + " provider response is not a JSON array")
+	}
+	return json.RawMessage(body), nil
+}
+
 // infoRetryDelays are the pauses before the second and third attempt. Some
 // providers answer 502/503/504 intermittently on single titles and succeed a
 // moment later; other statuses and transport errors are not retried.

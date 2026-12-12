@@ -158,6 +158,98 @@ func TestInfoRetryStopsWhenClientGoesAway(t *testing.T) {
 	}
 }
 
+// "name" is a number where the typed decoder expects a string, "cast" is an
+// object, which json.Unmarshal into []xtream.SeriesInfo always rejects.
+const seriesListFixture = `[{"num":1,"name":"Fixture One","series_id":10,"category_id":"4","rating":"7.5","provider_extra":{"a":1}},` +
+	`{"num":2,"name":12345,"series_id":11,"category_id":"","cast":{"x":1},"rating":"N/A","backdrop_path":""}]`
+
+func TestSeriesListFixtureBreaksTypedDecoder(t *testing.T) {
+	var s []xtream.SeriesInfo
+	if err := json.Unmarshal([]byte(seriesListFixture), &s); err == nil {
+		t.Fatal("expected the typed decoder to reject the fixture")
+	}
+}
+
+func TestSeriesListPreservesProviderJSON(t *testing.T) {
+	for _, category := range []string{"", "4"} {
+		t.Run("category="+category, func(t *testing.T) {
+			c := epgTestClient(t, http.StatusOK, seriesListFixture, func(r *http.Request) {
+				q := r.URL.Query()
+				_, has := q["category_id"]
+				if r.URL.Host != "provider.invalid" || r.URL.Path != "/player_api.php" || q.Get("action") != "get_series" || q.Get("username") != "fixture-user" || q.Get("password") != "fixture-password" || r.Header.Get("User-Agent") != "fixture-agent" || q.Get("category_id") != category || has != (category != "") {
+					t.Fatalf("incorrect provider request: %s", r.URL.Redacted())
+				}
+			})
+			values := url.Values{}
+			if category != "" {
+				values.Set("category_id", category)
+			}
+			response, status, err := c.Action(&config.ProxyConfig{}, getSeries, values)
+			if err != nil {
+				t.Fatalf("status=%d error=%v", status, err)
+			}
+			encoded, err := json.Marshal(response)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(encoded) != seriesListFixture {
+				t.Fatalf("response changed: %s", encoded)
+			}
+		})
+	}
+}
+
+func TestSeriesListErrorsReturnBadGateway(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"empty", 200, ""}, {"html", 200, "<html>failure</html>"}, {"object", 200, `{}`},
+		{"truncated", 200, `[{"series_id":1`}, {"provider-failure", 500, `[]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := epgTestClient(t, tc.status, tc.body, nil)
+			_, status, err := c.Action(&config.ProxyConfig{}, getSeries, url.Values{})
+			if err == nil || status != http.StatusBadGateway {
+				t.Fatalf("status=%d error=%v", status, err)
+			}
+			for _, secret := range []string{"fixture-password", "fixture-user", "provider.invalid"} {
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("error leaks %q", secret)
+				}
+			}
+		})
+	}
+}
+
+func TestSeriesListRetriesTransientProviderErrors(t *testing.T) {
+	saved := infoRetryDelays
+	infoRetryDelays = []time.Duration{0, 0}
+	defer func() { infoRetryDelays = saved }()
+	for _, tc := range []struct {
+		name      string
+		statuses  []int
+		wantCalls int
+		wantOK    bool
+	}{
+		{"502-then-ok", []int{502, 200}, 2, true},
+		{"always-502", []int{502}, 3, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			c := sequenceClient(t, tc.statuses, seriesListFixture, &calls)
+			_, status, err := c.Action(&config.ProxyConfig{}, getSeries, url.Values{})
+			if calls != tc.wantCalls {
+				t.Fatalf("calls=%d want %d", calls, tc.wantCalls)
+			}
+			if tc.wantOK != (err == nil) || (!tc.wantOK && status != http.StatusBadGateway) {
+				t.Fatalf("status=%d error=%v", status, err)
+			}
+		})
+	}
+}
+
 func TestInfoActionsMissingIDDoNotContactProvider(t *testing.T) {
 	for _, action := range []string{getSerieInfo, getVodInfo} {
 		t.Run(action, func(t *testing.T) {
